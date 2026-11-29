@@ -11,12 +11,16 @@ from transformers.models.mixtral.modeling_mixtral import (
     MixtralDecoderLayer,
     MixtralRMSNorm,
 )
-
+from transformers.models.qwen3.modeling_qwen3 import (
+    Qwen3DecoderLayer,
+    Qwen3RMSNorm,
+)
+from transformers.models.opt.modeling_opt import OPTDecoderLayer
 @torch.no_grad()
 def smooth_ln_fcs_llama_like(ln, fcs, act_scales, alpha=0.5):
     if not isinstance(fcs, list):
         fcs = [fcs]
-    assert isinstance(ln, (LlamaRMSNorm, MistralRMSNorm, MixtralRMSNorm))
+    assert isinstance(ln, (LlamaRMSNorm, MistralRMSNorm, MixtralRMSNorm, Qwen3RMSNorm, nn.LayerNorm))
     for fc in fcs:
         assert isinstance(fc, nn.Linear)
         assert ln.weight.numel() == fc.in_features == act_scales.numel()
@@ -42,7 +46,7 @@ def smooth_ln_fcs_llama_like(ln, fcs, act_scales, alpha=0.5):
 @torch.no_grad()
 def smooth_lm(model, scales, alpha=0.5):
     for name, module in model.named_modules():
-        if isinstance(module, (LlamaDecoderLayer, MistralDecoderLayer)):
+        if isinstance(module, (LlamaDecoderLayer, MistralDecoderLayer, Qwen3DecoderLayer)):
             attn_ln = module.input_layernorm  # attention forward norm
             qkv = [
                 module.self_attn.q_proj,
@@ -77,3 +81,23 @@ def smooth_lm(model, scales, alpha=0.5):
             fcs_input_scales = scales[name + ".block_sparse_moe.gate"]
 
             smooth_ln_fcs_llama_like(ffn_ln, fcs, fcs_input_scales, alpha)
+        elif isinstance(module, OPTDecoderLayer):
+            if not module.do_layer_norm_before:
+                raise ValueError(
+                    "SmoothQuant for post-norm OPT layers is not supported; "
+                    "OPT-6.7B is expected to use do_layer_norm_before=True."
+                )
+            qkv = [
+                module.self_attn.q_proj,
+                module.self_attn.k_proj,
+                module.self_attn.v_proj,
+            ]
+            qkv_input_scales = scales[name + ".self_attn.q_proj"]
+            smooth_ln_fcs_llama_like(
+                module.self_attn_layer_norm, qkv, qkv_input_scales, alpha
+            )
+
+            fc1_input_scales = scales[name + ".fc1"]
+            smooth_ln_fcs_llama_like(
+                module.final_layer_norm, module.fc1, fc1_input_scales, alpha
+            )

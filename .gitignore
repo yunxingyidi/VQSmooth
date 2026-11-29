@@ -10,16 +10,64 @@
 /Smoothquant/__pycache__
 /act_scales/__pycache__
 /.vscode
+/.idea/
+# Local skill links refer to this machine's external skill installation
+/.codex/skills/
 /act_scales/llama-2-7b.pt
 /Smoothquant/GroupQuant/__pycache__
 /Smoothquant/GroupQuant/test_group_quant_algorithm.py
 /VQquant/__pycache__
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+/kernel_meta/
 vq_smooth_cb8_sv2.pt
 /prof_result
 /reports
 /tools
 /group_matmul_add
-/benchmarks
-/custom_op
+/torch_npu_int
+/Smoothquant/custom_kernels
 
+# Local model checkpoints and activation calibration data
+/*.pt
+/*.pth
+/*.safetensors
+/checkpoints/
+/act_scales/*.pt
+/act_scales/*.pth
+
+# Reproducible custom-operator build products (keep source and perf reports)
+/custom_op/**/build/
+/custom_op/**/build_*/
+/custom_op/**/build-*/
+/custom_op/**/out/
+/custom_op/**/out_*/
+/custom_op/**/dist/
+/custom_op/**/*.egg-info/
+/custom_op/**/*.so
+/custom_op/**/*.so.*
+/custom_op/**/*.o
+/custom_op/**/*.a
+/custom_op/**/*.run
+/custom_op/**/CMakeFiles/
+/custom_op/**/CMakeCache.txt
+/custom_op/**/cmake_install.cmake
+/custom_op/**/compile_commands.json
+/custom_op/**/_CPack_Packages/
+/custom_op/quant_group_matmul_direct_reference/KernelLaunch/input/*.bin
+/custom_op/quant_group_matmul_direct_reference/KernelLaunch/output/*.bin
+
+# Runtime exception dumps
+*.log
+*.log.[0-9]*
+core
+core.[0-9]*
+/extra-info/data-dump/
+/fusion_result*.json
+/custom_op/**/docs/perf/**/*.csv

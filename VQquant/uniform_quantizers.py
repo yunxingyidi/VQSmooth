@@ -9,7 +9,6 @@ import torch_npu
 from torch import nn
 from torch.autograd import Function
 
-import inspect
 from typing import Iterable
 
 

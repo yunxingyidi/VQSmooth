@@ -10,9 +10,8 @@ from Smoothquant.group_quant import (
     GroupQLinear,
     QuantTensor,
     quantize_linears_in_parallel,
-    KVQuantTensor,
 )
-from fused_kv_attention import fused_quantized_kv_attention
+# from fused_kv_attention import fused_quantized_kv_attention
 from transformers.models.llama.configuration_llama import LlamaConfig
 from transformers.models.llama.modeling_llama import  LlamaRotaryEmbedding, apply_rotary_pos_emb, repeat_kv
 from transformers.utils import logging
@@ -21,6 +20,14 @@ from transformers.cache_utils import Cache
 from transformers.models.llama.modeling_llama import ACT2FN
 
 logger = logging.get_logger(__name__)
+
+
+def _use_fused_infer_attention():
+    return os.getenv("VQ_FUSED_ATTENTION", "0").strip().lower() in {
+        "1", "true", "on", "yes",
+    }
+
+
 class QuantLlamaMLP(nn.Module):
     def __init__(self, float_mlp, config, args, QClass=None):
         super().__init__()
@@ -89,7 +96,7 @@ class QuantLlamaAttention(nn.Module):
         self.num_key_value_heads = config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.max_position_embeddings = config.max_position_embeddings
-        self.rope_theta = config.rope_theta
+        # self.rope_theta = config.rope_theta
         self.is_causal = True
 
         self.q_proj = GroupQLinear.from_float(float_attention.q_proj, args, QClass=QClass)
@@ -114,36 +121,36 @@ class QuantLlamaAttention(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
-        if self.config.pretraining_tp > 1:
-            key_value_slicing = (self.num_key_value_heads * self.head_dim) // self.config.pretraining_tp
-            query_slices = self.q_proj.weight.split(
-                (self.num_heads * self.head_dim) // self.config.pretraining_tp, dim=0
-            )
-            key_slices = self.k_proj.weight.split(key_value_slicing, dim=0)
-            value_slices = self.v_proj.weight.split(key_value_slicing, dim=0)
+        # if self.config.pretraining_tp > 1:
+        #     key_value_slicing = (self.num_key_value_heads * self.head_dim) // self.config.pretraining_tp
+        #     query_slices = self.q_proj.weight.split(
+        #         (self.num_heads * self.head_dim) // self.config.pretraining_tp, dim=0
+        #     )
+        #     key_slices = self.k_proj.weight.split(key_value_slicing, dim=0)
+        #     value_slices = self.v_proj.weight.split(key_value_slicing, dim=0)
 
-            query_states = [F.linear(hidden_states, query_slices[i]) for i in range(self.config.pretraining_tp)]
-            query_states = torch.cat(query_states, dim=-1)
+        #     query_states = [F.linear(hidden_states, query_slices[i]) for i in range(self.config.pretraining_tp)]
+        #     query_states = torch.cat(query_states, dim=-1)
 
-            key_states = [F.linear(hidden_states, key_slices[i]) for i in range(self.config.pretraining_tp)]
-            key_states = torch.cat(key_states, dim=-1)
+        #     key_states = [F.linear(hidden_states, key_slices[i]) for i in range(self.config.pretraining_tp)]
+        #     key_states = torch.cat(key_states, dim=-1)
 
-            value_states = [F.linear(hidden_states, value_slices[i]) for i in range(self.config.pretraining_tp)]
-            value_states = torch.cat(value_states, dim=-1)
+        #     value_states = [F.linear(hidden_states, value_slices[i]) for i in range(self.config.pretraining_tp)]
+        #     value_states = torch.cat(value_states, dim=-1)
 
+        # else:
+        if not self.fake_quant:
+            q_hidden_states = QuantTensor(hidden_states)
+            query_states = self.q_proj(q_hidden_states)
+            key_states = self.k_proj(q_hidden_states)
+            value_states = self.v_proj(q_hidden_states)
+            query_states = query_states.dequantize()
+            key_states = key_states.dequantize()
+            value_states = value_states.dequantize()
         else:
-            if not self.fake_quant:
-                q_hidden_states = QuantTensor(hidden_states)
-                query_states = self.q_proj(q_hidden_states)
-                key_states = self.k_proj(q_hidden_states)
-                value_states = self.v_proj(q_hidden_states)
-                query_states = query_states.dequantize()
-                key_states = key_states.dequantize()
-                value_states = value_states.dequantize()
-            else:
-                query_states = self.q_proj(hidden_states)
-                key_states = self.k_proj(hidden_states)
-                value_states = self.v_proj(hidden_states)
+            query_states = self.q_proj(hidden_states)
+            key_states = self.k_proj(hidden_states)
+            value_states = self.v_proj(hidden_states)
 
         query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
         key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
@@ -171,17 +178,57 @@ class QuantLlamaAttention(nn.Module):
             key_states, value_states = past_key_value.update(
                 key_states, value_states, self.layer_idx, cache_kwargs
             )
-        key_states = repeat_kv(key_states, self.num_key_value_groups)
-        value_states = repeat_kv(value_states, self.num_key_value_groups)
+        use_fused_attention = _use_fused_infer_attention() and not output_attentions
+        if use_fused_attention:
+            original_attention_dtype = query_states.dtype
+            attention_dtype = getattr(self.config, "torch_dtype", torch.bfloat16)
+            if attention_dtype not in (torch.float16, torch.bfloat16):
+                attention_dtype = torch.bfloat16
+            query_states = query_states.to(attention_dtype)
+            key_states = key_states.to(attention_dtype)
+            value_states = value_states.to(attention_dtype)
+            # FIA supports GQA directly, so do not materialize repeated K/V.
+            # During decode q_len is one and all cached positions are visible.
+            # During prefill pass a boolean upper-triangular mask; True means
+            # masked for the NPU attention operator.
+            fused_mask = None
+            if q_len > 1:
+                fused_mask = torch.triu(
+                    torch.ones((q_len, key_states.shape[-2]), device=hidden_states.device,
+                               dtype=torch.bool),
+                    diagonal=1,
+                )
+                if attention_mask is not None:
+                    padding_mask = attention_mask[:, None, None, :].eq(0)
+                    fused_mask = fused_mask[None, None, :, :] | padding_mask
 
-        causal_mask = self.make_causal_mask(bsz, q_len, hidden_states.device, hidden_states.dtype)
-
-        if attention_mask is not None:
-            attn_mask = (1.0 - attention_mask) * float('-inf')
-            attn_mask = attn_mask.expand(bsz, 1, q_len, q_len)
-            final_mask = causal_mask + attn_mask
+            attn_output, _ = torch_npu.npu_fused_infer_attention_score(
+                query_states,
+                key_states,
+                value_states,
+                atten_mask=fused_mask,
+                num_heads=self.num_heads,
+                num_key_value_heads=self.num_key_value_heads,
+                input_layout="BNSD",
+                scale=1.0 / math.sqrt(self.head_dim),
+                pre_tokens=2147483647,
+                next_tokens=0 if q_len > 1 else 2147483647,
+                sparse_mode=0,
+            )
+            attn_output = attn_output.to(original_attention_dtype)
+            attn_weights = None
         else:
-            final_mask = causal_mask
+            key_states = repeat_kv(key_states, self.num_key_value_groups)
+            value_states = repeat_kv(value_states, self.num_key_value_groups)
+
+            causal_mask = self.make_causal_mask(bsz, q_len, hidden_states.device, hidden_states.dtype)
+
+            if attention_mask is not None:
+                attn_mask = (1.0 - attention_mask) * float('-inf')
+                attn_mask = attn_mask.expand(bsz, 1, q_len, q_len)
+                final_mask = causal_mask + attn_mask
+            else:
+                final_mask = causal_mask
 
         # attn_output, attn_weights = fused_quantized_kv_attention(
         #     key_states,
@@ -195,24 +242,26 @@ class QuantLlamaAttention(nn.Module):
         #     attention_dropout=self.attention_dropout,
         # )
 
-        # Original unfused path kept here for side-by-side debugging.
-        attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(self.head_dim)
-        attn_weights = attn_weights + final_mask
+            # Original unfused path kept here for side-by-side debugging.
+            attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(self.head_dim)
+            attn_weights = attn_weights + final_mask
 
-        # softmax
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-        attn_weights = nn.functional.dropout(attn_weights, p=self.attention_dropout, training=self.training)
+            # softmax
+            attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+            attn_weights = nn.functional.dropout(attn_weights, p=self.attention_dropout, training=self.training)
 
-        attn_output = torch.matmul(attn_weights, value_states)
+            attn_output = torch.matmul(attn_weights, value_states)
         attn_output = attn_output.transpose(1, 2).contiguous().reshape(bsz, q_len, -1)
 
         if not self.fake_quant:
             attn_output = QuantTensor(attn_output)
             attn_output = self.o_proj(attn_output)
-            return attn_output.dequantize(), attn_weights, past_key_value
+            return attn_output.dequantize(), attn_weights
+            # return attn_output.dequantize(), attn_weights, past_key_value
         else:
             attn_output = self.o_proj(attn_output)
-            return attn_output, attn_weights, past_key_value
+            return attn_output, attn_weights
+            # return attn_output, attn_weights, past_key_value
 
     def make_causal_mask(self, bsz, q_len, device, dtype):
         mask = torch.triu(torch.full((q_len, q_len), float('-inf'), device=device, dtype=dtype), diagonal=1)

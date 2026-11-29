@@ -1,0 +1,84 @@
+{
+  "shape": [
+    128,
+    4096,
+    2
+  ],
+  "centers": 256,
+  "device": "Ascend910B3 npu:3",
+  "timings": {
+    "legacy_torch": {
+      "median_ms": 207.41974900010973,
+      "samples_ms": [
+        207.8396719880402,
+        207.2958890348673,
+        207.41974900010973
+      ]
+    },
+    "fused_wrapper": {
+      "median_ms": 3.283730009570718,
+      "samples_ms": [
+        3.5771019756793976,
+        3.283730009570718,
+        3.265239065513015
+      ]
+    },
+    "fused_kernel": {
+      "median_ms": 2.6660460280254483,
+      "samples_ms": [
+        2.671686001121998,
+        2.6648460188880563,
+        2.6660460280254483
+      ]
+    }
+  },
+  "quality": [
+    {
+      "seed": 0,
+      "legacy_mse": 1.680681066318357e-06,
+      "fused_mse": 1.6184258129214868e-06,
+      "ratio": 0.962958318122043
+    },
+    {
+      "seed": 1,
+      "legacy_mse": 1.650236981731723e-06,
+      "fused_mse": 1.6631747712381184e-06,
+      "ratio": 1.0078399585329973
+    },
+    {
+      "seed": 2,
+      "legacy_mse": 1.5996311049093492e-06,
+      "fused_mse": 1.6581191175646381e-06,
+      "ratio": 1.03656343795503
+    }
+  ],
+  "wrapper_speedup": 63.16589622032468,
+  "scope": "KMeans++ initialization only; full-model baseline runs concurrently on other NPUs; FP32 sampling differs from legacy FP16 normalization",
+  "initialization_plus_10_lloyd_and_final_assignment": {
+    "torch": {
+      "median_ms": 670.8865480031818,
+      "samples_ms": [
+        671.2341199163347,
+        670.8865480031818,
+        670.8278579171747
+      ]
+    },
+    "ascendc": {
+      "median_ms": 466.7433990398422,
+      "samples_ms": [
+        466.8961700517684,
+        466.58624801784754,
+        466.7433990398422
+      ]
+    },
+    "speedup": 1.4373776884328546
+  },
+  "quality_shape": [
+    8,
+    1024,
+    2
+  ],
+  "quality_lloyd_iterations": 10,
+  "point_distribution": "normal, std=0.02",
+  "timing_method": "perf_counter with NPU synchronize before/after; 1 warmup, 3 timed samples; median"
+}

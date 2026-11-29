@@ -1,4 +1,5 @@
 import numpy as np
+import os
 import torch
 import torch_npu
 from torch import nn
@@ -108,11 +109,38 @@ def kmeans_vq(
         kmeans_m_step_3(centroids, n_centroids, assignments, X)
 
 def kpp_parallel_sampled(data: torch.Tensor, k: int):
+    """Batched K-Means++ initialization without materializing an R x R matrix.
+
+    The former implementation precomputed all pairwise distances for every
+    group in a batch.  OPT-6.7B's FC1 has R=16384, so even a batch of eight
+    groups needs 8 GiB just for that temporary float32 tensor.  K-Means++ only
+    needs the distance to the *nearest selected* center; maintaining that
+    vector gives identical sampling semantics with O(B * R) temporary memory.
+    The opt-in Ascend C backend instead uses FP32 weighted sampling; see
+    custom_op/vq_kmeans_init/README.md for its numerical contract.
+    """
+    backend = os.environ.get("VQSMOOTH_KPP_BACKEND", "torch").strip().lower()
+    if backend == "ascendc":
+        from custom_op.vq_kmeans_init import initialize
+        return initialize(data, k)[0]
+    if backend != "torch":
+        raise ValueError(f"Unsupported VQSMOOTH_KPP_BACKEND={backend}")
     N, R, D = data.shape
     all_init = []
 
     # 根据 N 分 batch，避免一次性生成过大矩阵
-    if N < 16:
+    configured_batch = os.environ.get("VQSMOOTH_KPP_BATCH_GROUPS")
+    if configured_batch is not None:
+        requested_batch = int(configured_batch)
+        if requested_batch <= 0:
+            raise ValueError("VQSMOOTH_KPP_BATCH_GROUPS must be positive")
+        # The nearest-center implementation stores O(B*R), rather than the
+        # old O(B*R*R) distance matrix. Bound its main temporary tensors to
+        # approximately 64 MiB while allowing larger initialization batches.
+        bytes_per_group = R * (4 * D + 16) + k * D * 2
+        batch_size = min(N, requested_batch, max(1, (64 * 1024**2) // bytes_per_group))
+        split_data = data.split(batch_size)
+    elif N < 16:
         split_data = data.split(1)
     elif N < 64:
         split_data = data.split(4)
@@ -124,21 +152,26 @@ def kpp_parallel_sampled(data: torch.Tensor, k: int):
         init = torch.zeros((B, k, D), dtype=torch.float16, device=batch.device)
         init[:, 0, :] = batch[:, 0, :]  # 每个矩阵第一个点作为初始中心
 
-        # 每个 batch 的距离矩阵
-        D2 = torch.zeros(B, k, R, dtype=torch.float16, device=batch.device)
-        all_dists = torch.cdist(batch.to(torch.float16), batch.to(torch.float16), p=2)  # [B, R, R]
-        D2[:, 0] = all_dists[:, 0]
+        # Keep only the current nearest-center distance for each row.  Retain
+        # float16 storage to match the precision of the previous D2 buffer.
+        batch_fp32 = batch.to(torch.float32)
+        nearest_dists = torch.cdist(
+            batch_fp32, batch_fp32[:, :1, :], p=2
+        ).squeeze(-1).to(torch.float16)  # [B, R]
 
         for i in range(1, k):
-            # 选最近的距离
-            dists = D2[:, :i].amin(dim=1)  # [B, R]
-            probs = (dists / dists.sum(dim=1, keepdims=True)).cumsum(dim=1)  # [B, R]
+            # Select according to the distance to the nearest selected center.
+            distance_sum = nearest_dists.sum(dim=1, keepdim=True)
+            probs = (nearest_dists / distance_sum.clamp_min(1e-12)).cumsum(dim=1)
 
             v = torch.rand(B, 1, device=batch.device)
             idx = torch.clip(torch.searchsorted(probs, v), 0, R - 1).unsqueeze(-1)  # [B, 1]
 
-            # 更新 D2 和 init
-            D2[:, i:i+1, :] = torch.gather(all_dists, 1, idx.expand(B, 1, R))
+            # Update the nearest distance using only the just-selected center,
+            # rather than one full all-pairs distance matrix.
+            selected = torch.gather(batch_fp32, 1, idx.expand(B, 1, D))
+            selected_dists = torch.cdist(batch_fp32, selected, p=2).squeeze(-1)
+            nearest_dists = torch.minimum(nearest_dists, selected_dists.to(torch.float16))
             init[:, i:i+1, :] = torch.gather(batch, 1, idx.expand(B, 1, D))
 
         all_init.append(init)

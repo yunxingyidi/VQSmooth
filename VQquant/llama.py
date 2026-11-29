@@ -246,12 +246,27 @@ def llama_eval(model, testenc, dev, profile=False):
         shift_logits = lm_logits[:, :-1, :].contiguous()
         shift_labels = testenc[:, (i * model.seqlen) : ((i + 1) * model.seqlen)][:, 1:]
         loss_fct = nn.CrossEntropyLoss()
-        loss = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
+        # Compute CE in FP32 even when model/logits are BF16/FP16.  This keeps
+        # the evaluation reduction numerically stable and makes a non-finite
+        # result point to the model output rather than half-precision loss math.
+        loss = loss_fct(
+            shift_logits.float().view(-1, shift_logits.size(-1)),
+            shift_labels.view(-1),
+        )
         neg_log_likelihood = loss.float() * model.seqlen
         nlls.append(neg_log_likelihood)
     if profile:
         profile_times["head_loss_s"] += time.perf_counter() - t_head_0
-    ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * model.seqlen))
+    stacked_nll = torch.stack(nlls)
+    mean_nll = stacked_nll.sum() / (nsamples * model.seqlen)
+    if not torch.isfinite(mean_nll).item():
+        bad = torch.nonzero(~torch.isfinite(stacked_nll)).flatten().cpu().tolist()
+        raise RuntimeError(
+            "PPL evaluation produced non-finite NLL values; "
+            f"bad_samples={bad[:16]}, total_bad={len(bad)}. "
+            "Check the selected quant backend's scale dtype/layout."
+        )
+    ppl = torch.exp(mean_nll)
 
     with open("ppl_log.txt", "a") as f:
         f.write(f"{ppl.item()}\n")

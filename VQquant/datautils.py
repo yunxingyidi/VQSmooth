@@ -17,8 +17,11 @@ def set_seed(seed):
 def load_tokenizer(model):
     from transformers import AutoTokenizer
 
+    model_name = str(model).lower()
+    # Qwen tokenization should use the fast tokenizer path for consistent PPL.
+    if "qwen" in model_name:
+        return AutoTokenizer.from_pretrained(model, use_fast=True)
     # LLaMA slow tokenizer may require protobuf when legacy=False.
-    # Force legacy mode here to keep the evaluation path lightweight.
     return AutoTokenizer.from_pretrained(model, use_fast=False, legacy=True)
 
 
