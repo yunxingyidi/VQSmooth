@@ -62,9 +62,10 @@ class QuantLlamaMLP(nn.Module):
     def forward(self, x):
         # down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         if not self.fake_quant:
-            x_quant = QuantTensor(x)
+            x_quant = QuantTensor(x, reuse_dequantized=True)
             gate = self.gate_proj(x_quant, return_quant_tensor=False)
             up = self.up_proj(x_quant, return_quant_tensor=False)
+            del x_quant
             activation = self.act_fn(gate) * up
             activation = QuantTensor(activation)
             out = self.down_proj(activation, return_quant_tensor=False)
@@ -117,6 +118,7 @@ class QuantLlamaAttention(nn.Module):
         use_cache: bool = False,
         cache_position: Optional[torch.LongTensor] = None,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # will become mandatory in v4.46
+        past_key_values: Optional[Cache] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
@@ -140,10 +142,11 @@ class QuantLlamaAttention(nn.Module):
 
         # else:
         if not self.fake_quant:
-            q_hidden_states = QuantTensor(hidden_states)
+            q_hidden_states = QuantTensor(hidden_states, reuse_dequantized=True)
             query_states = self.q_proj(q_hidden_states)
             key_states = self.k_proj(q_hidden_states)
             value_states = self.v_proj(q_hidden_states)
+            del q_hidden_states
             query_states = query_states.dequantize()
             key_states = key_states.dequantize()
             value_states = value_states.dequantize()
@@ -168,7 +171,8 @@ class QuantLlamaAttention(nn.Module):
             cos, sin = position_embeddings
 
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-        
+        if past_key_values is not None:
+            past_key_value = past_key_values
         if past_key_value is not None:
             cache_kwargs = {
                 "sin": sin,
@@ -192,6 +196,10 @@ class QuantLlamaAttention(nn.Module):
             # During prefill pass a boolean upper-triangular mask; True means
             # masked for the NPU attention operator.
             fused_mask = None
+            if q_len == 1 and attention_mask is not None and attention_mask.ndim == 4:
+                # HF uses True for visible positions. FIA uses True for masked positions.
+                fused_mask = (~attention_mask if attention_mask.dtype == torch.bool
+                              else attention_mask < 0).contiguous()
             if q_len > 1:
                 fused_mask = torch.triu(
                     torch.ones((q_len, key_states.shape[-2]), device=hidden_states.device,
@@ -221,12 +229,16 @@ class QuantLlamaAttention(nn.Module):
             key_states = repeat_kv(key_states, self.num_key_value_groups)
             value_states = repeat_kv(value_states, self.num_key_value_groups)
 
-            causal_mask = self.make_causal_mask(bsz, q_len, hidden_states.device, hidden_states.dtype)
+            kv_len = key_states.shape[-2]
+            causal_mask = self.make_causal_mask(q_len, kv_len, hidden_states.device, hidden_states.dtype)
 
             if attention_mask is not None:
-                attn_mask = (1.0 - attention_mask) * float('-inf')
-                attn_mask = attn_mask.expand(bsz, 1, q_len, q_len)
-                final_mask = causal_mask + attn_mask
+                if attention_mask.ndim == 2:
+                    attention_mask = attention_mask[:, None, None, :].bool()
+                if attention_mask.dtype == torch.bool:
+                    final_mask = causal_mask.masked_fill(~attention_mask, float('-inf'))
+                else:
+                    final_mask = causal_mask + attention_mask
             else:
                 final_mask = causal_mask
 
@@ -263,6 +275,6 @@ class QuantLlamaAttention(nn.Module):
             return attn_output, attn_weights
             # return attn_output, attn_weights, past_key_value
 
-    def make_causal_mask(self, bsz, q_len, device, dtype):
-        mask = torch.triu(torch.full((q_len, q_len), float('-inf'), device=device, dtype=dtype), diagonal=1)
-        return mask.unsqueeze(0).expand(bsz, 1, q_len, q_len)
+    def make_causal_mask(self, q_len, kv_len, device, dtype):
+        mask = torch.full((q_len, kv_len), float('-inf'), device=device, dtype=dtype)
+        return torch.triu(mask, diagonal=kv_len - q_len + 1)[None, None]

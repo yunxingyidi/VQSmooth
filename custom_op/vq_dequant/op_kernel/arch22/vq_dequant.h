@@ -6,7 +6,7 @@
 namespace NsVqDequant {
 using namespace AscendC;
 
-template <typename T>
+template <typename T, bool PackedIndices = false>
 class VqDequant {
 public:
     __aicore__ inline void Init(GM_ADDR indices, GM_ADDR codebook, GM_ADDR output,
@@ -38,45 +38,62 @@ public:
 
     __aicore__ inline void Process()
     {
-        const int64_t rowBegin = rowsPerCore_ * GetBlockIdx();
-        const int64_t rowEnd = Min(rowBegin + rowsPerCore_, outFeatures_);
         // D=2 uses the same relative group offsets for every G tile.  Keep
         // them resident for the entire kernel instead of rebuilding them for
         // every (N, G) tile.
         LocalTensor<int32_t> groupOffsets =
             groupOffsetQueue_.template AllocTensor<int32_t>();
         for (int64_t g = 0; g < gTile_; ++g) {
-            groupOffsets.SetValue(g, static_cast<int32_t>(g * 2));
+            groupOffsets.SetValue(g, static_cast<int32_t>(g * 2 * sizeof(T)));
         }
 
-        // A codebook tile is immutable and shared by every row handled by
-        // this core.  Walk G outside N so that it is copied from GM only once
-        // and remains in UB while all N tiles are decoded.
-        for (int64_t gBegin = 0; gBegin < groups_; gBegin += gTile_) {
-            const int64_t gCount = Min(gTile_, groups_ - gBegin);
-            const int64_t groupElems = AlignUp(gCount * groupWidth_, 32 / sizeof(T));
-            CopyCodebookIn(gBegin, gCount, groupElems);
-            LocalTensor<T> codebookLocal =
-                codebookQueue_.template DeQue<T>();
-            for (int64_t nBegin = rowBegin; nBegin < rowEnd; nBegin += nTile_) {
-                const int64_t nCount = Min(nTile_, rowEnd - nBegin);
-                const int64_t nStride = AlignUp(nCount, 32);
-                CopyIndicesIn(nBegin, nCount, gBegin, gCount);
-                if (codebookSize_ == 256) {
-                    Compute<true>(codebookLocal, groupOffsets, nCount, nStride,
-                                  gCount, groupElems);
-                } else {
-                    Compute<false>(codebookLocal, groupOffsets, nCount, nStride,
-                                   gCount, groupElems);
-                }
-                CopyOut(nBegin, nCount, gBegin, gCount, groupElems);
+        if constexpr (PackedIndices) {
+            const auto ready = static_cast<event_t>(pipe_.FetchEventID(HardEvent::S_V));
+            SetFlag<HardEvent::S_V>(ready);
+            WaitFlag<HardEvent::S_V>(ready);
+            // Share one codebook tile across four full row tiles. Assign the
+            // (row stripe, group tile) pairs independently to balance tails.
+            const int64_t stripe = 4 * nTile_;
+            const int64_t tiles = groups_ / gTile_;
+            const int64_t tasks = ((outFeatures_ + stripe - 1) / stripe) * tiles;
+            for (int64_t task = GetBlockIdx(); task < tasks; task += GetBlockNum()) {
+                const int64_t row = task / tiles * stripe;
+                DecodeRows(task % tiles * gTile_, row, Min(row + stripe, outFeatures_), groupOffsets);
             }
-            codebookQueue_.FreeTensor(codebookLocal);
+        } else {
+            const int64_t row = rowsPerCore_ * GetBlockIdx();
+            for (int64_t g = 0; g < groups_; g += gTile_) {
+                DecodeRows(g, row, Min(row + rowsPerCore_, outFeatures_), groupOffsets);
+            }
         }
         groupOffsetQueue_.FreeTensor(groupOffsets);
     }
 
 private:
+    __aicore__ inline void DecodeRows(int64_t gBegin, int64_t rowBegin, int64_t rowEnd,
+                                     LocalTensor<int32_t> groupOffsets)
+    {
+        const int64_t gCount = Min(gTile_, groups_ - gBegin);
+        const int64_t groupElems = AlignUp(gCount * groupWidth_, 32 / sizeof(T));
+        CopyCodebookIn(gBegin, gCount, groupElems);
+        LocalTensor<T> codebookLocal =
+            codebookQueue_.template DeQue<T>();
+        for (int64_t nBegin = rowBegin; nBegin < rowEnd; nBegin += nTile_) {
+            const int64_t nCount = Min(nTile_, rowEnd - nBegin);
+            const int64_t nStride = AlignUp(nCount, 32);
+            CopyIndicesIn(nBegin, nCount, gBegin, gCount);
+            if (codebookSize_ == 256) {
+                Compute<true>(codebookLocal, groupOffsets, nCount, nStride,
+                              gCount, groupElems);
+            } else {
+                Compute<false>(codebookLocal, groupOffsets, nCount, nStride,
+                               gCount, groupElems);
+            }
+            CopyOut(nBegin, nCount, gBegin, gCount, groupElems);
+        }
+        codebookQueue_.FreeTensor(codebookLocal);
+    }
+
     __aicore__ inline int64_t Min(int64_t lhs, int64_t rhs) const
     {
         return lhs < rhs ? lhs : rhs;
@@ -91,6 +108,13 @@ private:
                                          int64_t gBegin, int64_t gCount)
     {
         LocalTensor<uint8_t> indexLocal = indexQueue_.template AllocTensor<uint8_t>();
+        if constexpr (PackedIndices) {
+            // The direct Split-K entry point supplies complete 32-group tiles.
+            DataCopy(indexLocal, indices_[(gBegin / 32 * outFeatures_ + nBegin) * 32],
+                     static_cast<uint32_t>(nCount * 32));
+            indexQueue_.EnQue(indexLocal);
+            return;
+        }
         const int64_t gStride = AlignUp(gCount, 32);
         DataCopyExtParams indexParams{
             static_cast<uint16_t>(nCount), static_cast<uint32_t>(gCount),
@@ -122,27 +146,21 @@ private:
                                    int64_t nCount, int64_t nStride,
                                    int64_t gCount, int64_t groupElems)
     {
-        if constexpr (sizeof(T) == sizeof(int8_t)) {
-            if constexpr (kFullUint8Codebook) {
-                if (groupWidth_ == 2 && gCount == gTile_) {
-                    ComputeD2Int8(codebookLocal, groupOffsets, nCount, nStride,
-                                  gCount, groupElems);
-                    return;
-                }
+        if constexpr (kFullUint8Codebook) {
+            // A full 32-group tile has no row padding in the index buffer.
+            if (groupWidth_ == 2 && gCount == 32) {
+                ComputeD2Packed(codebookLocal, groupOffsets, nCount, gCount);
+                return;
             }
         }
         ComputeScalar<kFullUint8Codebook>(codebookLocal, nCount, nStride,
                                           gCount, groupElems);
     }
 
-    // Fast path for the deployed W8A8 VQ format: a D=2 group maps to two
-    // adjacent int8 elements. Build one byte offset per (n, g), then gather
-    // packed int16 pairs with the vector unit instead of scalar copying both
-    // elements through LocalTensor::GetValue/SetValue.
-    __aicore__ inline void ComputeD2Int8(LocalTensor<T> codebookLocal,
-                                         LocalTensor<int32_t> groupOffsetLocal,
-                                         int64_t nCount, int64_t nStride,
-                                         int64_t gCount, int64_t groupElems)
+    // Gather adjacent D=2 elements as a single word, preserving their bits.
+    __aicore__ inline void ComputeD2Packed(LocalTensor<T> codebookLocal,
+                                           LocalTensor<int32_t> groupOffsetLocal,
+                                           int64_t nCount, int64_t gCount)
     {
         LocalTensor<uint8_t> indexLocal = indexQueue_.template DeQue<uint8_t>();
         LocalTensor<T> outputLocal = outputQueue_.template AllocTensor<T>();
@@ -154,19 +172,29 @@ private:
         LocalTensor<int32_t> offsetI32 = offsetLocal.template ReinterpretCast<int32_t>();
         Cast(offsetI32, indexHalfLocal, RoundMode::CAST_RINT, count);
         PipeBarrier<PIPE_V>();
-        // groupElems is 32 or 64 on the D=2 fast path. Convert the codebook
-        // row number into a byte offset with a vector shift.
-        const int32_t shift = groupElems == 64 ? 6 : 5;
+        // Each codebook row is 64 bytes for INT8 or 128 bytes for BF16.
+        constexpr int32_t shift = sizeof(T) == 1 ? 6 : 7;
         ShiftLeft(offsetI32, offsetI32, shift, count);
         PipeBarrier<PIPE_V>();
-        for (int64_t n = 0; n < nCount; ++n) {
-            Add(offsetI32[n * gCount], offsetI32[n * gCount], groupOffsetLocal,
-                static_cast<int32_t>(gCount));
+        if constexpr (PackedIndices) {
+            // Broadcast the same 32 group offsets to every row of this tile.
+            const BinaryRepeatParams strides{1, 1, 1, 4, 4, 0};
+            Add(offsetI32, offsetI32, groupOffsetLocal, 32,
+                static_cast<uint8_t>(nCount), strides);
+        } else {
+            for (int64_t n = 0; n < nCount; ++n) {
+                Add(offsetI32[n * gCount], offsetI32[n * gCount], groupOffsetLocal,
+                    static_cast<int32_t>(gCount));
+            }
         }
         PipeBarrier<PIPE_V>();
-        Gather(outputLocal.template ReinterpretCast<int16_t>(),
-               codebookLocal.template ReinterpretCast<int16_t>(), offsetLocal, static_cast<uint32_t>(0),
-               static_cast<uint32_t>(nCount * gCount));
+        if constexpr (sizeof(T) == 1) {
+            Gather(outputLocal.template ReinterpretCast<int16_t>(),
+                   codebookLocal.template ReinterpretCast<int16_t>(), offsetLocal, 0U, count);
+        } else {
+            Gather(outputLocal.template ReinterpretCast<int32_t>(),
+                   codebookLocal.template ReinterpretCast<int32_t>(), offsetLocal, 0U, count);
+        }
         PipeBarrier<PIPE_V>();
         outputQueue_.EnQue(outputLocal);
         indexQueue_.FreeTensor(indexLocal);

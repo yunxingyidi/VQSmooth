@@ -67,6 +67,10 @@ NPU tests use `VQSMOOTH_TEST_DEVICE` (default `npu:3`).
 
 ## Current scope
 
+On Ascend 910B, dense `forward` uses vector Gather for full 32-group tiles
+with 256 codewords and `D=2`. It moves each pair as one 16-bit word for INT8
+or one 32-bit word for BF16. Other shapes and partial tiles use scalar lookup.
+
 These remain standalone dequantization operators and do not fuse VQ lookup
 with INT8 matmul. `forward_nz` removes the dense transpose and ND-to-NZ
 materializations between dequantization and the existing custom MatMul, while

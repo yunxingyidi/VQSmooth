@@ -10,14 +10,14 @@ CLEAN=false
 PACKAGE_ONLY=false
 usage() {
     echo 'Usage: custom_op/build.sh [target] [--soc=ascend910b] [-j8] [--python=/path/python] [--test]'
-    echo 'Targets: all, registry, adapters, vq_dequant, quant_group_matmul, vq_kmeans_init, direct'
+    echo 'Targets: all, registry, adapters, vq_dequant, quant_group_matmul, vq_kmeans_init, vq_lut, direct'
     echo 'registry builds OPP packages only; operator targets also build their adapters.'
-    echo '--test supports all, vq_dequant and vq_kmeans_init; Registry adapter tests use installed OPP packages.'
+    echo '--test supports all, vq_dequant, vq_kmeans_init and vq_lut; Registry adapter tests use installed OPP packages.'
     echo '--make_clean removes build directories for the selected target.'
 }
 for arg in "$@"; do
     case "$arg" in
-        all|registry|adapters|vq_dequant|quant_group_matmul|vq_kmeans_init|direct) TARGET=$arg ;;
+        all|registry|adapters|vq_dequant|quant_group_matmul|vq_kmeans_init|vq_lut|direct) TARGET=$arg ;;
         quant_group_matmul_direct_reference) TARGET=direct ;;
         --soc=*) SOC=${arg#*=} ;;
         --python=*) PYTHON_BIN=${arg#*=} ;;
@@ -39,11 +39,11 @@ if $PACKAGE_ONLY; then
     case "$TARGET" in vq_dequant|quant_group_matmul) ;; *) echo "--package-only requires a Registry operator target" >&2; exit 1 ;; esac
 fi
 if $RUN_TESTS; then
-    case "$TARGET" in all|vq_dequant|vq_kmeans_init) ;; *) echo '--test supports all/vq_dequant/vq_kmeans_init' >&2; exit 1 ;; esac
+    case "$TARGET" in all|vq_dequant|vq_kmeans_init|vq_lut) ;; *) echo '--test supports all/vq_dequant/vq_kmeans_init/vq_lut' >&2; exit 1 ;; esac
 fi
 if $CLEAN; then
-    for name in vq_dequant quant_group_matmul vq_kmeans_init; do
-        if [[ "$TARGET" == all || "$TARGET" == "$name" || ( "$TARGET" == registry && "$name" != vq_kmeans_init ) ]]; then
+    for name in vq_dequant quant_group_matmul vq_kmeans_init vq_lut; do
+        if [[ "$TARGET" == all || "$TARGET" == "$name" || ( "$TARGET" == registry && ( "$name" == vq_dequant || "$name" == quant_group_matmul ) ) ]]; then
             rm -rf "$ROOT_DIR/$name/build"
         fi
         if [[ "$TARGET" == all || "$TARGET" == adapters || "$TARGET" == "$name" ]]; then
@@ -79,10 +79,12 @@ for name in vq_dequant quant_group_matmul; do
     if [[ "$TARGET" == all || "$TARGET" == registry || "$TARGET" == "$name" ]]; then build_registry "$name"; fi
     if ! $PACKAGE_ONLY && [[ "$TARGET" == all || "$TARGET" == adapters || "$TARGET" == "$name" ]]; then build_adapter "$name"; fi
 done
-if [[ "$TARGET" == all || "$TARGET" == vq_kmeans_init ]]; then
-    configure "$ROOT_DIR/vq_kmeans_init" -DASC_DIR="$ASC_CONFIG" -DPython3_EXECUTABLE="$PYTHON_BIN"
-    cmake --build "$ROOT_DIR/vq_kmeans_init/build" -j"$JOBS"
-fi
+for name in vq_kmeans_init vq_lut; do
+    if [[ "$TARGET" == all || "$TARGET" == "$name" ]]; then
+        configure "$ROOT_DIR/$name" -DASC_DIR="$ASC_CONFIG" -DPython3_EXECUTABLE="$PYTHON_BIN"
+        cmake --build "$ROOT_DIR/$name/build" -j"$JOBS"
+    fi
+done
 if [[ "$TARGET" == all || "$TARGET" == direct ]]; then
     source="$ROOT_DIR/quant_group_matmul_direct_reference/KernelLaunch"
     # CANN 8.5's legacy helper rewrites preprocess .o files in place. Reusing
@@ -98,8 +100,9 @@ if [[ "$TARGET" == all || "$TARGET" == direct ]]; then
 fi
 if $RUN_TESTS; then
     tests=()
-    [[ "$TARGET" != vq_kmeans_init ]] && tests+=("$ROOT_DIR/vq_dequant/tests/test_vq_dequant.py")
-    [[ "$TARGET" != vq_dequant ]] && tests+=("$ROOT_DIR/vq_kmeans_init/test_vq_kmeans_init.py")
+    [[ "$TARGET" == all || "$TARGET" == vq_dequant ]] && tests+=("$ROOT_DIR/vq_dequant/tests/test_vq_dequant.py")
+    [[ "$TARGET" == all || "$TARGET" == vq_kmeans_init ]] && tests+=("$ROOT_DIR/vq_kmeans_init/test_vq_kmeans_init.py")
+    [[ "$TARGET" == all || "$TARGET" == vq_lut ]] && tests+=("$ROOT_DIR/vq_lut/test_vq_lut.py")
     cd "$ROOT_DIR/.."
     "$PYTHON_BIN" -m pytest "${tests[@]}" -q
 fi

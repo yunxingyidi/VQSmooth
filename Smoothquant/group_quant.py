@@ -167,30 +167,33 @@ def dequantize_weight_per_channel_absmax(t_q, scales):
 
 @dataclass
 class QuantTensor:
-    def __init__(
-        self,
-        x,
-    ):
-        super().__init__()
-        B, T, H = x.shape
-        device = x.device
+    """Per-token INT8 activations with optional reuse across read-only consumers."""
 
-        self.activation = torch.empty_like(
-            x, device=device, dtype=torch.int8
-        )
-        self.scales = torch.empty(
-            B, T, 1, device=device, dtype=torch.bfloat16
-        )
+    def __init__(self, x, *, reuse_dequantized=False):
+        if x.ndim != 3:
+            raise ValueError("QuantTensor expects [batch, sequence, hidden]")
+        self._reuse_dequantized = reuse_dequantized
         self.quantize(x)
 
     def quantize(self, x, n_bits=8):
+        if (x.shape[-1] in (4096, 11008) and x.numel() > 0 and n_bits == 8
+                and x.device.type == "npu" and x.dtype == torch.bfloat16 and x.is_contiguous()):
+            from custom_op.vq_lut import quant_token
+            self.activation, self.scales, self._dequantized = quant_token(x)
+            return
         q_max = 2 ** (n_bits - 1) - 1
         self.scales = x.abs().amax(dim=-1, keepdim=True)  # [B, T, 1]
         self.scales.clamp_(min=1e-5).div_(q_max)
         self.activation = (x / self.scales).round().clamp(-q_max, q_max).to(torch.int8)
+        self._dequantized = None
 
     def dequantize(self):
-        return self.activation.to(torch.bfloat16) * self.scales
+        if self._dequantized is not None:
+            return self._dequantized
+        value = self.activation.to(torch.bfloat16) * self.scales
+        if self._reuse_dequantized:
+            self._dequantized = value
+        return value
 
 
 class DenseW8A8Linear(nn.Module):
@@ -359,6 +362,17 @@ class GroupQLinear(nn.Module):
         super(GroupQLinear, self).to(*args, **kwargs)
         return self
 
+    def _row_major_indices(self):
+        indices = self.weight_indices
+        if indices.ndim == 3:
+            return indices.transpose(0, 1).reshape(self.out_features, self.n_groups)
+        return indices
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.weight_indices.ndim == 3:
+            destination[prefix + "weight_indices"] = self._row_major_indices()
+
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict,
         missing_keys, unexpected_keys, error_msgs
@@ -374,6 +388,11 @@ class GroupQLinear(nn.Module):
             and tuple(value.shape) == (self.n_groups, self.out_features)
         ):
             state_dict[key] = value.transpose(0, 1).contiguous()
+        if (self.weight_indices.ndim == 3 and key in state_dict
+                and tuple(state_dict[key].shape) == (self.out_features, self.n_groups)):
+            from custom_op.vq_lut import pack_split_k_indices
+
+            state_dict[key] = pack_split_k_indices(state_dict[key])
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict,
             missing_keys, unexpected_keys, error_msgs
@@ -390,16 +409,21 @@ class GroupQLinear(nn.Module):
         # MatMul throughput: decode each immutable INT8 matrix once and retain
         # it on the execution device.  Keep this restricted to the explicit
         # backend so vq-fused/npu preserve their existing memory behavior.
-        cache_decoded = _env_str("VQSMOOTH_WQ_BACKEND", "npu").lower() == "vq-throughput"
+        cache_decoded = self.weight_quant and _env_str("VQSMOOTH_WQ_BACKEND", "npu").lower() == "vq-throughput"
         cache_key = ("decoded_weight_q", str(device))
         if cache_decoded:
             cached = self._decoded_weight_cache.get(cache_key)
             if cached is not None:
                 return cached
-        _load_vq_dequant_op()
-        indices = self.weight_indices.to(device=device).contiguous()
-        codebook = self.weight_codebook.to(device=device).contiguous()
-        weight_q = torch.ops.vq_dequant.forward(indices, codebook)
+        if self.weight_indices.ndim == 3 and device.type == "npu":
+            from custom_op.vq_lut import dequant_packed
+
+            weight_q = dequant_packed(self.weight_indices.to(device), self.weight_codebook.to(device).contiguous())
+        else:
+            _load_vq_dequant_op()
+            indices = self._row_major_indices().to(device=device).contiguous()
+            codebook = self.weight_codebook.to(device=device).contiguous()
+            weight_q = torch.ops.vq_dequant.forward(indices, codebook)
         if cache_decoded:
             self._decoded_weight_cache[cache_key] = weight_q
         return weight_q
@@ -413,7 +437,7 @@ class GroupQLinear(nn.Module):
             )
         device = torch.device(device)
         _load_vq_dequant_op()
-        indices = self.weight_indices.to(device=device).contiguous()
+        indices = self._row_major_indices().to(device=device).contiguous()
         codebook = self.weight_codebook.to(device=device).contiguous()
         return torch.ops.vq_dequant.forward_nz(indices, codebook)
 
@@ -467,10 +491,31 @@ class GroupQLinear(nn.Module):
                 else:
                     device = x.device
                     x_dq = x
-                weight_q = self._decode_weight_q(device)
-                # weight_dq = dequantize_weight_per_channel_absmax(self.weight, self.weight_scales)
                 bias = self.bias.squeeze(0) if self.bias is not None else None
-                y = torch.nn.functional.linear(x_dq, weight_q, bias)
+                if (
+                    self.weight is None
+                    and self.weight_codebook.dtype == x_dq.dtype == torch.bfloat16
+                    and self.codebook_width == 8
+                    and self.in_features == 2 * self.n_groups
+                    and 0 < self.n_groups <= 16384 and self.n_groups % 32 == 0
+                    and self.out_features <= 12288
+                    and device.type == "npu" and bias is None
+                ):
+                    from custom_op.vq_lut import pack_split_k_indices, split_k_gemv
+
+                    if self.weight_indices.ndim == 2:
+                        # Keep the registered buffer writable on subsequent checkpoint loads.
+                        with torch.inference_mode(False):
+                            self.weight_indices = pack_split_k_indices(self.weight_indices)
+                    if x_dq.numel() == self.in_features:
+                        y = split_k_gemv(
+                            x_dq.reshape(-1).contiguous(), self.weight_codebook.contiguous(), self.weight_indices
+                        ).reshape(*x_dq.shape[:-1], self.out_features)
+                    else:
+                        y = torch.nn.functional.linear(x_dq, self._decode_weight_q(device))
+                else:
+                    weight_q = self._decode_weight_q(device)
+                    y = torch.nn.functional.linear(x_dq, weight_q, bias)
 
             # ACLNN LayerNorm requires its input to have the model dtype. Both
             # custom W8A8 backends may return FP32 accumulators, so normalize
